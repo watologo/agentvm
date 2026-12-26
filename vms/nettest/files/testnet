@@ -1,0 +1,14 @@
+#!/bin/bash -p
+# testnet COMMAND [ARGS...]: run a command as user "agent" inside the network under test.
+# The command may send raw packets and configure the interface, but is not root.
+# This is the only thing "agent" may run through sudo (/etc/sudoers).
+set -euo pipefail
+[ $# -gt 0 ] || { echo "usage: testnet COMMAND [ARGS...]" >&2; exit 2; }
+[ "$EUID" -eq 0 ] || exec sudo -n /usr/local/bin/testnet "$@"
+
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+caps=-all,+net_raw,+net_admin,+net_bind_service
+exec ip netns exec test \
+    setpriv --reuid agent --regid agent --init-groups --no-new-privs \
+        --bounding-set "$caps" --inh-caps "$caps" --ambient-caps "$caps" \
+    env HOME=/home/agent USER=agent LOGNAME=agent NMAP_PRIVILEGED=1 "$@"

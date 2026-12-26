@@ -1,0 +1,18 @@
+# Starts VM %i, but only after its firewall is loaded. The management network has no autostart and is
+# started here. So after a reboot, a plain "virsh start" without this unit fails instead of running the
+# VM without its firewall.
+[Unit]
+Description=Agent VM %i
+Wants=network-online.target
+After=network-online.target firewalld.service libvirtd.service virtqemud.socket virtnetworkd.socket
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/agentvm/%i/firewall.nft
+ExecStart=-/usr/bin/virsh -q -c qemu:///system net-start %i-mgmt
+ExecStart=/usr/bin/virsh -q -c qemu:///system start %i
+ExecStop=-/usr/bin/virsh -q -c qemu:///system shutdown %i
+
+[Install]
+WantedBy=multi-user.target

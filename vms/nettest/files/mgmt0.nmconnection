@@ -1,0 +1,12 @@
+[connection]
+id=mgmt0
+type=ethernet
+interface-name=mgmt0
+
+[ipv4]
+method=manual
+address1=10.99.1.10/24,10.99.1.1
+dns=10.99.1.1;
+
+[ipv6]
+method=disabled

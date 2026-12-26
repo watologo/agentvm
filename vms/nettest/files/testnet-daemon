@@ -1,0 +1,10 @@
+#!/bin/bash
+# Service testnet.service: moves test0 into the network namespace "test" and keeps DHCP running there.
+# (systemd must not start "ip netns exec" directly: SELinux confines it and the start fails.)
+set -euo pipefail
+[ -e /run/netns/test ] || ip netns add test
+ip -n test link set lo up
+if [ -e /sys/class/net/test0 ]; then ip link set test0 netns test; fi
+ip -n test link set test0 up
+# --reboot 0: after switching networks, do not ask for the previous network's address.
+exec ip netns exec test dhcpcd --nobackground --reboot 0 --timeout 0 --noipv4ll test0

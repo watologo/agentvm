@@ -1,0 +1,37 @@
+# Host firewall for the VM "nettest". Loaded by agentvm@nettest.service before the VM starts.
+#
+# This is THE security boundary of the management side. It holds even if the agent is root in the VM.
+# It does not cover the network under test: there the VM is meant to be an ordinary client.
+#
+# The table only ever restricts. "accept" here just means "not dropped by this table"; firewalld and
+# libvirt still apply their own rules afterwards. "drop" is final.
+
+table inet agentvm_nettest
+delete table inet agentvm_nettest
+
+table inet agentvm_nettest {
+	# Published by Anthropic: https://platform.claude.com/docs/en/api/ip-addresses (inbound, IPv4)
+	set anthropic {
+		type ipv4_addr
+		flags interval
+		elements = { 160.79.104.0/23, 153.61.224.0/22 }
+	}
+
+	# VM -> this host: DNS only. Replies to SSH connections opened from the host are "established".
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+		iifname != "virbr-nettest" accept
+		ct state established,related accept
+		ip saddr 10.99.1.10 ip daddr 10.99.1.1 meta l4proto { tcp, udp } th dport 53 accept
+		counter drop
+	}
+
+	# VM -> anywhere else: HTTPS to Anthropic only. Nothing may open connections to the VM.
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname != "virbr-nettest" oifname != "virbr-nettest" accept
+		ct state established,related accept
+		iifname "virbr-nettest" ip saddr 10.99.1.10 ip daddr @anthropic tcp dport 443 accept
+		counter drop
+	}
+}

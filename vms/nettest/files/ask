@@ -1,0 +1,11 @@
+#!/bin/bash
+# ask [CLAUDE OPTIONS...]: read a prompt from stdin, run Claude unattended, print JSON.
+# Continue a conversation with: ask --resume SESSION_ID
+# Do not add --bare: it ignores the subscription token.
+set -euo pipefail
+cd "$HOME/work"
+CLAUDE_CODE_OAUTH_TOKEN=$(< "$HOME/.config/claude-token")
+export CLAUDE_CODE_OAUTH_TOKEN
+export DISABLE_UPDATES=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+export BASH_DEFAULT_TIMEOUT_MS=600000 BASH_MAX_TIMEOUT_MS=3600000   # scans can be slow
+exec claude -p --output-format json --permission-mode bypassPermissions "$@"

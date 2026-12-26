@@ -1,0 +1,6 @@
+# Complete sudo policy of this VM. Replaces the openSUSE default (/usr/etc/sudoers), which lets every
+# user run anything with the root password.
+Defaults env_reset
+Defaults secure_path="/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+root  ALL=(ALL:ALL) ALL
+agent ALL=(root) NOPASSWD: /usr/local/bin/testnet

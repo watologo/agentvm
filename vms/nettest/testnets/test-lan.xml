@@ -1,0 +1,7 @@
+<!-- A network the VM may be attached to for testing. The bridge must exist on the host (host/bridges.md).
+     One file per network; the files in this directory are the complete list of allowed test networks. -->
+<network>
+  <name>test-lan</name>
+  <forward mode='bridge'/>
+  <bridge name='br-lan'/>
+</network>

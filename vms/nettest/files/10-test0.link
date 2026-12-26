@@ -1,0 +1,5 @@
+[Match]
+MACAddress=52:54:00:99:01:02
+
+[Link]
+Name=test0

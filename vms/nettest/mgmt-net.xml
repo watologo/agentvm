@@ -1,0 +1,15 @@
+<!-- Management network of the VM "nettest": SSH in, Anthropic API out. Restricted by firewall.nft.
+     DNS answers only for anthropic.com; "address=/#/" makes every other name fail.
+     No DHCP: the VM has the fixed address 10.99.1.10. -->
+<network xmlns:dnsmasq='http://libvirt.org/schemas/network/dnsmasq/1.0'>
+  <name>nettest-mgmt</name>
+  <forward mode='nat'/>
+  <bridge name='virbr-nettest' stp='on' delay='0'/>
+  <dns>
+    <forwarder domain='anthropic.com'/>
+  </dns>
+  <ip address='10.99.1.1' netmask='255.255.255.0'/>
+  <dnsmasq:options>
+    <dnsmasq:option value='address=/#/'/>
+  </dnsmasq:options>
+</network>

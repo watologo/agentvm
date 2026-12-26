@@ -1,0 +1,12 @@
+[Unit]
+Description=Network under test: test0 in namespace "test"
+Wants=sys-subsystem-net-devices-test0.device
+After=sys-subsystem-net-devices-test0.device NetworkManager.service
+
+[Service]
+ExecStart=/usr/local/sbin/testnet-daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

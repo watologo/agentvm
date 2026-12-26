@@ -1,0 +1,283 @@
+#!/bin/bash
+# Builds and manages agent VMs on this libvirt host. Contains no security policy: that is in vms/NAME/.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+
+export LIBVIRT_DEFAULT_URI=qemu:///system
+image_url=https://download.opensuse.org/distribution/leap/16.0/appliances/Leap-16.0-Minimal-VM.x86_64-Cloud.qcow2
+image=${image_url##*/}
+images=/var/lib/libvirt/images/agentvm
+disk_size=20G
+
+die()  { echo "error: $*" >&2; exit 1; }
+say()  { echo "== $*"; }
+
+usage() {
+    cat <<EOF
+usage: agentvm check   NAME           read-only check of the host's requirements
+       agentvm create  NAME           build, install and start the VM
+       agentvm verify  NAME           test the security setup of the running VM
+       agentvm net     NAME TESTNET   attach the VM's test interface to vms/NAME/testnets/TESTNET.xml
+       agentvm destroy NAME           delete the VM and its disk
+start/stop: systemctl start|stop agentvm@NAME        console: virsh console NAME
+EOF
+    exit 2
+}
+
+# Temporary directory, deleted on exit. $1: where to create it.
+make_tmp() {
+    tmp=$(mktemp -d "$1/agentvm.XXXXXX")
+    trap 'rm -rf "${tmp:?}"' EXIT
+}
+
+testnets() { local f; for f in "$dir"/testnets/*.xml; do [ ! -e "$f" ] || basename "$f" .xml; done; }
+xml()      { xmllint --xpath "string($2)" "$1"; }
+
+# The libvirt interface that is not the management interface: "MAC NETWORK"
+test_interface() { virsh domiflist "$name" "$@" | awk -v m="$name-mgmt" 'NR > 2 && NF && $3 != m {print $5, $3}'; }
+
+# --- check ----------------------------------------------------------------------------------------------
+
+check() {
+    local bad=0 c net br
+    problem() { echo "PROBLEM  $*"; bad=1; }
+    note()    { echo "note     $*"; }
+
+    [ -e /dev/kvm ] || problem "/dev/kvm is missing (virtualization disabled in the BIOS?)"
+    for c in virsh nft qemu-img virt-customize guestfish gpg curl xmllint ssh-keygen; do
+        command -v "$c" >/dev/null || problem "command missing: $c"
+    done
+    virsh -q version >/dev/null 2>&1 || problem "cannot connect to libvirt ($LIBVIRT_DEFAULT_URI)"
+    for c in claude-token controller.pub admin.pub; do
+        [ -s "secrets/$name/$c" ] || problem "missing: secrets/$name/$c (see README)"
+    done
+
+    br=$(xml "$dir/mgmt-net.xml" /network/bridge/@name)
+    c=$(xml "$dir/mgmt-net.xml" /network/ip/@address)
+    if [ -n "$(ip -4 -o addr show | awk -v br="$br" -v net="${c%.*}." '$2 != br && index($4, net) == 1')" ]; then
+        problem "${c%.*}.0/24 is already used on this host"
+    fi
+    for net in $(testnets); do
+        br=$(xml "$dir/testnets/$net.xml" /network/bridge/@name)
+        if [ ! -d "/sys/class/net/$br/bridge" ]; then
+            problem "$net: bridge $br does not exist (see host/bridges.md)"
+        elif [ -n "$(ip -o addr show dev "$br")" ]; then
+            note "$net: this host has an address on $br, so the VM can reach the host there:"
+            ip -br addr show dev "$br"
+        fi
+    done
+    if [ "$(cat /proc/sys/net/bridge/bridge-nf-call-iptables 2>/dev/null || echo 0)" = 1 ]; then
+        note "bridge-nf-call-iptables=1 (often set by Docker): host firewall rules also filter bridged"
+        note "traffic, so test results may show this host's rules instead of your network's."
+    fi
+    [ $bad = 0 ] && echo "ok       requirements met"
+    return $bad
+}
+
+# --- create ---------------------------------------------------------------------------------------------
+
+# Downloads the openSUSE image if there is a newer one. Only the key in host/ is accepted.
+fetch_image() {
+    local want
+    curl -fsSL -o "$tmp/sum" "$image_url.sha256"
+    curl -fsSL -o "$tmp/sum.asc" "$image_url.sha256.asc"
+    install -d -m 700 "$tmp/gpg"
+    gpg --homedir "$tmp/gpg" --quiet --import host/opensuse-signing-key.asc
+    gpg --homedir "$tmp/gpg" --quiet --trust-model always --verify "$tmp/sum.asc" "$tmp/sum" \
+        || die "bad signature on the image checksum"
+    want=$(awk '{print $1}' "$tmp/sum")
+    if ! echo "$want  $images/$image" | sha256sum --check --status 2>/dev/null; then
+        say "downloading $image"
+        curl -fL --progress-bar -o "$tmp/$image" "$image_url"
+        echo "$want  $tmp/$image" | sha256sum --check --status || die "image checksum mismatch"
+        mv "$tmp/$image" "$images/$image"
+    fi
+}
+
+build_disk() {
+    install -d -m 700 "$tmp/build" "$tmp/build/secrets"
+    cp -R "$dir/files" "$dir/provision.sh" "$tmp/build/"
+    cp "secrets/$name/claude-token" "secrets/$name/controller.pub" "$tmp/build/secrets/"
+    cat "secrets/$name/admin.pub" "$etc/host_key.pub" > "$tmp/build/secrets/root_keys"
+    cp "$images/$image" "$tmp/disk.qcow2"
+    qemu-img resize -q "$tmp/disk.qcow2" "$disk_size"
+    export LIBGUESTFS_BACKEND=direct
+    # Root is partition 3 (XFS) in this image. It has almost no free space, so grow it before installing.
+    guestfish -a "$tmp/disk.qcow2" <<EOF
+run
+part-expand-gpt /dev/sda
+part-resize /dev/sda 3 -34
+mount /dev/sda3 /
+xfs-growfs /
+EOF
+    virt-customize -a "$tmp/disk.qcow2" --memsize 2048 \
+        --copy-in "$tmp/build:/root" --run-command 'bash /root/build/provision.sh' --selinux-relabel
+}
+
+define_testnet() {
+    local file=$dir/testnets/$1.xml current
+    if current=$(virsh net-dumpxml "$1" 2>/dev/null); then
+        [ "$(xml - /network/bridge/@name <<< "$current")" = "$(xml "$file" /network/bridge/@name)" ] \
+            || die "libvirt network $1 uses another bridge than $file. Remove it: virsh net-destroy $1; virsh net-undefine $1"
+    else
+        virsh -q net-define "$file"
+    fi
+    virsh -q net-autostart "$1"
+    grep -q '^Active:.*yes' <<< "$(virsh net-info "$1")" || virsh -q net-start "$1"
+}
+
+create() {
+    local net
+    check || die "fix the problems above first"
+    ! virsh dominfo "$name" >/dev/null 2>&1 || die "VM $name exists. To rebuild: agentvm destroy $name"
+    [ ! -e "$images/$name.qcow2" ] || die "$images/$name.qcow2 exists"
+
+    install -d -m 711 "$images"
+    install -d -m 700 /etc/agentvm "$etc"
+    # This host's own key, used by "agentvm verify". The host controls the VM anyway.
+    [ -e "$etc/host_key" ] || ssh-keygen -q -t ed25519 -N '' -C agentvm-host -f "$etc/host_key"
+    : > "$etc/known_hosts"
+
+    make_tmp "$images"
+    fetch_image
+    say "building the disk (takes a few minutes)"
+    build_disk
+    install -m 600 "$tmp/disk.qcow2" "$images/$name.qcow2"
+
+    say "installing VM, networks and firewall"
+    install -m 600 "$dir/firewall.nft" "$etc/firewall.nft"
+    install -m 644 host/agentvm@.service /etc/systemd/system/
+    virsh -q net-define "$dir/mgmt-net.xml"
+    for net in $(testnets); do define_testnet "$net"; done
+    virsh -q define "$dir/domain.xml"
+    systemctl daemon-reload
+    systemctl enable --now "agentvm@$name.service"
+    say "$name is starting. Next: agentvm verify $name"
+}
+
+# --- net ------------------------------------------------------------------------------------------------
+
+switch_net() {
+    local net=$1 mac when=(--config)
+    [ -e "$dir/testnets/$net.xml" ] || die "unknown test network '$net'. Allowed: $(testnets | xargs)"
+    mac=$(test_interface --inactive | cut -d' ' -f1)
+    [ "$(wc -w <<< "$mac")" = 1 ] || die "expected exactly one test interface"
+    make_tmp /tmp
+    cat > "$tmp/if.xml" <<EOF
+<interface type='network'>
+  <mac address='$mac'/><source network='$net'/><model type='virtio'/><link state='up'/>
+</interface>
+EOF
+    define_testnet "$net"
+    if [ "$(virsh domstate "$name" | head -1)" = running ]; then
+        when+=(--live)
+        virsh -q domif-setlink "$name" "$mac" down     # "unplug", so that the VM asks for a new address
+        sleep 2
+    fi
+    virsh -q update-device "$name" "$tmp/if.xml" "${when[@]}"
+    virsh domiflist "$name"
+}
+
+# --- verify ---------------------------------------------------------------------------------------------
+
+verify() {
+    local failed=0 ip hostip gw i
+    ip=$(sed -n 's/^address1=\([0-9.]*\).*/\1/p' "$dir/files/mgmt0.nmconnection")
+    hostip=$(xml "$dir/mgmt-net.xml" /network/ip/@address)
+
+    root()  { ssh -n -i "$etc/host_key" -o BatchMode=yes -o ConnectTimeout=5 -o LogLevel=ERROR \
+                  -o UserKnownHostsFile="$etc/known_hosts" -o StrictHostKeyChecking=accept-new "root@$ip" "$@"; }
+    agent() { root "runuser -l agent -c $(printf %q "$1")"; }
+    tcp()   { agent "timeout 4 bash -c '</dev/tcp/$1/$2'"; }
+    yes()   { if "${@:2}" >/dev/null 2>&1; then echo "ok    $1"; else echo "FAIL  $1"; failed=1; fi; }
+    no()    { if "${@:2}" >/dev/null 2>&1; then echo "FAIL  $1"; failed=1; else echo "ok    $1"; fi; }
+    # A blocked connection proves something only if the target answers at all, so try from the host first.
+    blocked() {
+        if timeout 4 bash -c "</dev/tcp/$2/$3" 2>/dev/null; then no "$1" tcp "$2" "$3"
+        else echo "skip  $1: not reachable from the host either"; fi
+    }
+
+    say "host"
+    yes "firewall is loaded"                          nft list table inet "agentvm_$name"
+    yes "installed firewall equals the project's"     cmp "$dir/firewall.nft" "$etc/firewall.nft"
+    no  "libvirt does not autostart the VM itself"    sh -c "virsh dominfo $name | grep -q '^Autostart:.*enable'"
+    no  "libvirt does not autostart the mgmt network" sh -c "virsh net-info $name-mgmt | grep -q '^Autostart:.*yes'"
+
+    # Without a working connection every "blocked" test below would pass for the wrong reason.
+    for i in {1..30}; do root true 2>/dev/null && break; sleep 3; done
+    root true || die "no SSH to $ip"
+
+    say "management network"
+    yes "Anthropic API reachable"          tcp api.anthropic.com 443
+    no  "other names do not resolve"       agent "getent ahosts example.com"
+    no  "no IPv6 on mgmt0"                 agent "ip -6 -o addr show dev mgmt0 | grep -q ."
+    gw=$(ip -4 route show default | awk '{print $3; exit}')
+    blocked "internet blocked (1.1.1.1:443)"  1.1.1.1 443
+    blocked "LAN gateway blocked ($gw:80)"    "$gw" 80
+    blocked "LAN gateway blocked ($gw:53)"    "$gw" 53
+    blocked "this host's SSH blocked"         "$hostip" 22
+
+    say "agent is not root"
+    no  "sudo refuses other commands"      agent "sudo -n id"
+    yes "SELinux is enforcing"             root "[ \$(getenforce) = Enforcing ]"
+
+    if agent "command -v testnet" >/dev/null; then
+        say "test network: $(test_interface | cut -d' ' -f2)"
+        no  "test0 is not visible outside testnet"  agent "ip link show test0"
+        yes "test0 is visible inside testnet"       agent "testnet ip link show test0"
+        no  "mgmt0 is not visible inside testnet"   agent "testnet ip link show mgmt0"
+        yes "testnet commands are not root"         agent "[ \$(testnet id -u) != 0 ]"
+        yes "raw scans work"                        agent "testnet nmap -n -sS -Pn -p 9 127.0.0.1"
+        root "ip -n test -br addr show dev test0"
+    fi
+
+    if getent passwd agentjump >/dev/null; then
+        say "jump user"
+        i=$(sshd -T -C "user=agentjump,host=x,addr=192.0.2.1")
+        yes "may only forward to $ip:22"   grep -qx "permitopen $ip:22" <<< "$i"
+        yes "gets no shell"                grep -qx "forcecommand /usr/bin/false" <<< "$i"
+        yes "gets no remote forwarding"    grep -qx "allowtcpforwarding local" <<< "$i"
+    fi
+
+    say "Claude"
+    yes "answers with JSON"  agent "echo 'Reply with OK' | ask | jq -e '.is_error == false'"
+    echo
+    [ $failed = 0 ] || die "some checks FAILED"
+    echo "All checks passed."
+}
+
+# --- destroy --------------------------------------------------------------------------------------------
+
+destroy() {
+    local answer
+    read -rp "Delete VM '$name' including its disk? Type the name to confirm: " answer
+    [ "$answer" = "$name" ] || die "not confirmed"
+    systemctl disable "agentvm@$name.service" 2>/dev/null || true
+    virsh -q destroy "$name" 2>/dev/null || true
+    systemctl stop "agentvm@$name.service" 2>/dev/null || true
+    virsh -q undefine "$name" 2>/dev/null || true
+    virsh -q net-destroy "$name-mgmt" 2>/dev/null || true
+    virsh -q net-undefine "$name-mgmt" 2>/dev/null || true
+    ! virsh dominfo "$name" >/dev/null 2>&1 || die "could not remove the VM; disk and firewall are kept"
+    rm -f "${images:?}/${name:?}.qcow2"
+    nft delete table inet "agentvm_$name" 2>/dev/null || true      # last: the VM never runs without it
+    say "$name deleted. Kept: test networks, $etc, secrets/$name"
+}
+
+# --------------------------------------------------------------------------------------------------------
+
+[ $# -ge 2 ] || usage
+cmd=$1 name=$2 dir=vms/$2 etc=/etc/agentvm/$2
+[[ $name =~ ^[a-z][a-z0-9]*$ ]] || die "invalid VM name"
+[ -d "$dir" ] || die "no such VM: $dir"
+[ "$EUID" -eq 0 ] || die "must run as root"
+umask 077
+
+case $cmd in
+    check)   check ;;
+    create)  create ;;
+    verify)  verify ;;
+    net)     [ $# -eq 3 ] || usage; switch_net "$3" ;;
+    destroy) destroy ;;
+    *)       usage ;;
+esac
